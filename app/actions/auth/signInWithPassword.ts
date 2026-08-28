@@ -14,6 +14,7 @@ import {
   registrarFalhaDeLogin,
   AUTH_LIMITS,
 } from "@/lib/auth/rate-limit";
+import { recuperarSignupSemOrganizacao } from "@/lib/auth/recuperar-signup";
 
 export type SignInResult = {
   ok: false;
@@ -32,10 +33,7 @@ export type SignInResult = {
  *
  * On failure: returns an error discriminator. Caller renders inline message.
  */
-export async function signInWithPassword(
-  input: LoginInput,
-  next?: string,
-): Promise<SignInResult> {
+export async function signInWithPassword(input: LoginInput, next?: string): Promise<SignInResult> {
   const parsed = loginSchema.safeParse(input);
   if (!parsed.success) {
     return {
@@ -97,6 +95,34 @@ export async function signInWithPassword(
     return { ok: false, error: "mfa_required", challengeId: verifiedTotp.id };
   }
 
+  let destinoRecuperado: string | null = null;
+  try {
+    const recuperacao = await recuperarSignupSemOrganizacao(data.user);
+    if (recuperacao.recuperado) {
+      destinoRecuperado = recuperacao.destino;
+      if ("conviteRecusado" in recuperacao) {
+        await audit({
+          action: "auth.signup_provision_recusado",
+          actorUserId: data.user.id,
+          metadata: { motivo: recuperacao.conviteRecusado },
+          requestId,
+          ip,
+          userAgent,
+        });
+      }
+    }
+  } catch (e) {
+    destinoRecuperado = "/login?error=provisionamento";
+    await audit({
+      action: "auth.signup_provision_failed",
+      actorUserId: data.user.id,
+      metadata: { reason: e instanceof Error ? e.message : String(e) },
+      requestId,
+      ip,
+      userAgent,
+    });
+  }
+
   await audit({
     action: "auth.login_success",
     actorUserId: data.user.id,
@@ -107,5 +133,5 @@ export async function signInWithPassword(
   });
 
   // Server-side redirect ensures fresh session cookie is sent to browser.
-  redirect(safeNext(next, "/app/inbox"));
+  redirect(destinoRecuperado ?? safeNext(next, "/app/inbox"));
 }

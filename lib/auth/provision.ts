@@ -15,9 +15,34 @@ function slugify(name: string): string {
 
 type ProvisionUser = {
   id: string;
-  email?: string;
-  user_metadata?: Record<string, unknown>;
+  email?: string | null;
+  user_metadata?: Record<string, unknown> | null;
 };
+
+/**
+ * Descobre se o usuário já pertence a alguma organização ativa.
+ *
+ * A consulta usa service role porque este é justamente o instante em que um
+ * signup novo ainda não tem tenant para atravessar a RLS. Erro de banco não é
+ * tratado como ausência: fazer isso poderia criar uma segunda empresa durante
+ * uma indisponibilidade temporária.
+ */
+export async function findActiveOrganizationForUser(userId: string): Promise<string | null> {
+  const admin = createAdminClient();
+  const { data, error } = await admin
+    .from("user_organizations")
+    .select("organization_id")
+    .eq("user_id", userId)
+    .is("revoked_at", null)
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`signup provisioning: membership lookup failed: ${error.message}`);
+  }
+
+  return data?.organization_id ?? null;
+}
 
 /**
  * Provisiona o tenant de um usuário recém-confirmado via signup self-service:
@@ -35,15 +60,10 @@ export async function ensureTenantForUser(
   user: ProvisionUser,
 ): Promise<{ provisioned: boolean; organizationId?: string }> {
   const admin = createAdminClient();
-
-  const { data: existing } = await admin
-    .from("user_organizations")
-    .select("organization_id")
-    .eq("user_id", user.id)
-    .is("revoked_at", null)
-    .limit(1)
-    .maybeSingle();
-  if (existing) return { provisioned: false, organizationId: existing.organization_id };
+  const existingOrganizationId = await findActiveOrganizationForUser(user.id);
+  if (existingOrganizationId) {
+    return { provisioned: false, organizationId: existingOrganizationId };
+  }
 
   const orgName =
     (user.user_metadata?.org_name as string | undefined)?.trim() ||

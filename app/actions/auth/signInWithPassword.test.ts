@@ -9,10 +9,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { headers } from "next/headers";
+import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { recuperarSignupSemOrganizacao } from "@/lib/auth/recuperar-signup";
 
 vi.mock("next/headers", () => ({ headers: vi.fn() }));
 vi.mock("@/lib/supabase/server", () => ({ createClient: vi.fn() }));
+vi.mock("@/lib/auth/recuperar-signup", () => ({
+  recuperarSignupSemOrganizacao: vi.fn(async () => ({ recuperado: false })),
+}));
 vi.mock("@/lib/audit", async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   audit: vi.fn(async () => undefined),
@@ -41,6 +46,7 @@ describe("signInWithPassword — teto de tentativas", () => {
         mfa: { listFactors: vi.fn(async () => ({ data: { totp: [{ id: "f1" }] } })) },
       },
     } as never);
+    vi.mocked(recuperarSignupSemOrganizacao).mockResolvedValue({ recuperado: false });
   });
 
   it("recusa a 6ª tentativa contra a mesma conta sem chamar o provedor", async () => {
@@ -80,5 +86,33 @@ describe("signInWithPassword — teto de tentativas", () => {
     // Nenhuma das dez foi barrada: se o sucesso contasse, a 6ª seria.
     expect(resultados.filter((r) => r?.error === "rate_limited")).toHaveLength(0);
     expect(signIn).toHaveBeenCalledTimes(10);
+  });
+
+  it("conclui o signup órfão e entra no onboarding antes da caixa de entrada", async () => {
+    const { signInWithPassword } = await import("./signInWithPassword");
+    const user = {
+      id: "u-signup",
+      email: "dona@empresa.com.br",
+      user_metadata: { org_name: "Empresa Nova" },
+    };
+    signIn.mockResolvedValue({ data: { user, session: {} }, error: null } as never);
+    vi.mocked(createClient).mockResolvedValue({
+      auth: {
+        signInWithPassword: signIn,
+        mfa: { listFactors: vi.fn(async () => ({ data: { totp: [] } })) },
+      },
+    } as never);
+    vi.mocked(recuperarSignupSemOrganizacao).mockResolvedValue({
+      recuperado: true,
+      destino: "/onboarding/welcome",
+    });
+
+    await signInWithPassword({
+      email: "dona@empresa.com.br",
+      password: "senha-certa-123",
+    });
+
+    expect(recuperarSignupSemOrganizacao).toHaveBeenCalledWith(user);
+    expect(vi.mocked(redirect)).toHaveBeenCalledWith("/onboarding/welcome");
   });
 });
